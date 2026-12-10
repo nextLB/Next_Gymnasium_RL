@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+
+# 本地环境变量与密钥
+.env
+
+# 本地账号数据库
+accounts.db*
+
+
+# IDE / 编辑器
+.idea/
+.vscode/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+
+# 编译链接
+build/
+
+# Windows 客户端打包输出
+dist/
+
+# 程序运行
+logs/
+
