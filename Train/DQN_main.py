@@ -95,7 +95,7 @@ class TrainingConfig:
 
     # ---------- 日志与保存 ----------
     # 日志目录：每次运行会备份旧的 train.log，再新建 train.log
-    logDir: str = os.path.join(PROJECT_ROOT, "logs")
+    logDir: str = r"D:\LB\results\DQN_models\logs"
     logFileName: str = "train.log"
     logFrequency: int = 5
     movingAverageWindow: int = 50
