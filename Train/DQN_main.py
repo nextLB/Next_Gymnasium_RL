@@ -6,12 +6,18 @@ import os
 import random
 import shutil
 import sys
+import time
 import traceback
 from dataclasses import dataclass, field
 from datetime import datetime
 
 import numpy as np
 import torch
+
+try:
+    import psutil
+except ImportError:
+    psutil = None
 
 # 让脚本在任意工作目录下都能导入项目内的模块
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -103,6 +109,10 @@ class TrainingConfig:
     # 模型保存目录：可直接改成任意路径，例如 r"D:\LB\models\assault"
     checkpointDir: str = r"D:\LB\results\DQN_models"
 
+    # ---------- 资源监控 ----------
+    enableResourceMonitor: bool = True
+    resourceMonitorInterval: float = 10.0   # 每多少秒输出一次资源信息
+
 
 def preprocessFrame(frame: np.ndarray) -> np.ndarray:
     """将 ALE 的 RGB 帧转换为模型输入格式，保持原始分辨率
@@ -136,6 +146,71 @@ def resolveImageShape(environment: AtariEnvironment) -> tuple[int, int, int]:
         )
 
     return (observationShape[2], observationShape[0], observationShape[1])
+
+
+def printDeviceInfo(agent=None) -> None:
+    """打印 PyTorch、CUDA、CPU 与模型实际设备信息"""
+    print("-" * 64)
+    print(f"PyTorch: {torch.__version__}")
+    print(f"CUDA build: {torch.version.cuda}")
+
+    if torch.cuda.is_available():
+        print(f"CUDA available: True | GPU 数量: {torch.cuda.device_count()}")
+        for index in range(torch.cuda.device_count()):
+            print(f"GPU {index}: {torch.cuda.get_device_name(index)}")
+    else:
+        print("CUDA available: False | GPU: 不可用，使用 CPU")
+
+    print(f"CPU 线程数: {torch.get_num_threads()}")
+
+    if agent is not None:
+        modelDevice = next(agent.policyNetwork.parameters()).device
+        print(f"模型实际设备: {modelDevice}")
+
+    # 预热 psutil 的 CPU 采样，避免第一次读取返回 0
+    if psutil is not None:
+        psutil.cpu_percent(interval=None)
+
+    print("-" * 64)
+
+
+def getResourceUsage() -> dict:
+    """获取当前 CPU、内存与 GPU 使用情况"""
+    usage = {
+        "cpuPercent": None,
+        "processRamMb": None,
+        "systemRamPercent": None,
+        "gpuUtilPercent": None,
+        "gpuMemUsedGb": None,
+        "gpuMemTotalGb": None,
+        "torchCudaAllocatedMb": None,
+    }
+
+    if psutil is not None:
+        usage["cpuPercent"] = psutil.cpu_percent(interval=None)
+        process = psutil.Process(os.getpid())
+        usage["processRamMb"] = process.memory_info().rss / 1024**2
+        usage["systemRamPercent"] = psutil.virtual_memory().percent
+
+    if torch.cuda.is_available():
+        try:
+            usage["gpuUtilPercent"] = torch.cuda.utilization(0)
+        except Exception:
+            pass
+
+        try:
+            freeBytes, totalBytes = torch.cuda.mem_get_info(0)
+            usage["gpuMemUsedGb"] = (totalBytes - freeBytes) / 1024**3
+            usage["gpuMemTotalGb"] = totalBytes / 1024**3
+        except Exception:
+            pass
+
+        try:
+            usage["torchCudaAllocatedMb"] = torch.cuda.memory_allocated(0) / 1024**2
+        except Exception:
+            pass
+
+    return usage
 
 
 def setupLogging(config: TrainingConfig) -> tuple:
@@ -224,6 +299,9 @@ def main(config: TrainingConfig | None = None) -> None:
             agent = DQNAgent(config)
             experience = GeneralExperienceBuffer(config.replayBufferCapacity)
 
+            # 打印硬件与设备信息
+            printDeviceInfo(agent)
+
             # 训练统计
             episodeRewards = []
             episodeLosses = []
@@ -235,6 +313,11 @@ def main(config: TrainingConfig | None = None) -> None:
             lastModelPath = os.path.join(config.checkpointDir, "last_model.pth")
 
             os.makedirs(config.checkpointDir, exist_ok=True)
+
+            # 资源监控计时起点
+            lastMonitorTime = time.perf_counter()
+            lastMonitorSteps = agent.stepsCompleted
+            lastMonitorUpdates = agent.updateCount
 
             for episode in range(1, config.trainingEpisodes + 1):
                 # 只在第一个回合固定随机种子，后续回合让环境继续使用自身随机状态
@@ -290,6 +373,57 @@ def main(config: TrainingConfig | None = None) -> None:
                     state = nextState
                     totalReward += reward
                     stepsInEpisode += 1
+
+                    # 按时间间隔输出 CPU / 内存 / GPU / 训练速度
+                    if config.enableResourceMonitor:
+                        now = time.perf_counter()
+                        if now - lastMonitorTime >= config.resourceMonitorInterval:
+                            elapsed = now - lastMonitorTime
+                            usage = getResourceUsage()
+
+                            stepsPerSecond = (
+                                (agent.stepsCompleted - lastMonitorSteps) / elapsed
+                                if elapsed > 0 else 0.0
+                            )
+                            updatesPerSecond = (
+                                (agent.updateCount - lastMonitorUpdates) / elapsed
+                                if elapsed > 0 else 0.0
+                            )
+
+                            parts = []
+                            if usage["cpuPercent"] is not None:
+                                parts.append(f"CPU: {usage['cpuPercent']:.0f}%")
+                            if usage["processRamMb"] is not None:
+                                parts.append(f"进程内存: {usage['processRamMb']:.0f}MB")
+                            if usage["systemRamPercent"] is not None:
+                                parts.append(f"系统内存: {usage['systemRamPercent']:.0f}%")
+
+                            if torch.cuda.is_available():
+                                gpuUtil = usage["gpuUtilPercent"]
+                                gpuUtilText = f"{gpuUtil}%" if gpuUtil is not None else "未知"
+                                parts.append(f"GPU: {gpuUtilText}")
+
+                                if usage["gpuMemUsedGb"] is not None:
+                                    parts.append(
+                                        f"显存: {usage['gpuMemUsedGb']:.2f}/"
+                                        f"{usage['gpuMemTotalGb']:.2f}GB"
+                                    )
+
+                                if usage["torchCudaAllocatedMb"] is not None:
+                                    parts.append(
+                                        f"Torch显存: {usage['torchCudaAllocatedMb']:.0f}MB"
+                                    )
+                            else:
+                                parts.append("GPU: 不可用")
+
+                            parts.append(f"速度: {stepsPerSecond:.1f} step/s")
+                            parts.append(f"更新: {updatesPerSecond:.1f} update/s")
+
+                            print(f"资源 | {' | '.join(parts)}")
+
+                            lastMonitorTime = now
+                            lastMonitorSteps = agent.stepsCompleted
+                            lastMonitorUpdates = agent.updateCount
 
                     if done:
                         break
