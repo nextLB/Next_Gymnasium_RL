@@ -10,7 +10,6 @@ import traceback
 from dataclasses import dataclass, field
 from datetime import datetime
 
-import cv2
 import numpy as np
 import torch
 
@@ -52,9 +51,7 @@ class TrainingConfig:
     # ---------- 环境 ----------
     environmentName: str = "ALE/Pong-v5"
     observationType: str = "rgb"
-    # 预处理目标尺寸：int 表示正方形边长；None 表示保持原始分辨率
-    imageSize: int | tuple[int, int] | None = 84
-    # 由 observationSpace 自动推导，格式 (C, H, W)
+    # 由 observationSpace 自动推导，保持环境原始分辨率，格式 (C, H, W)
     imageShape: tuple[int, int, int] | None = field(default=None, init=False)
     seed: int = 42
     device: torch.device = field(
@@ -107,38 +104,25 @@ class TrainingConfig:
     checkpointDir: str = r"D:\LB\results\DQN_models"
 
 
-def preprocessFrame(frame: np.ndarray, imageShape: tuple[int, int, int]) -> np.ndarray:
-    """将 ALE 的 RGB 帧预处理为模型输入格式
+def preprocessFrame(frame: np.ndarray) -> np.ndarray:
+    """将 ALE 的 RGB 帧转换为模型输入格式，保持原始分辨率
 
     参数:
-        frame:      ALE 输出的 RGB 帧，形状为 (H, W, 3)，uint8
-        imageShape: 目标形状 (C, H, W)，当前只支持 C=3
+        frame: ALE 输出的 RGB 帧，形状为 (H, W, 3)，uint8
 
     返回:
-        (C, H, W) 的 uint8 数组，数值范围 [0, 255]
+        (3, H, W) 的 uint8 数组，数值范围 [0, 255]
     """
     if frame.ndim != 3 or frame.shape[2] != 3:
         raise ValueError(f"当前预处理只支持 RGB 帧，得到的 shape={frame.shape}")
-    if imageShape[0] != 3:
-        raise ValueError(f"imageShape 的通道数必须为 3，当前为 {imageShape[0]}")
-
-    targetHeight, targetWidth = imageShape[1], imageShape[2]
-
-    if (frame.shape[0], frame.shape[1]) != (targetHeight, targetWidth):
-        frame = cv2.resize(
-            frame,
-            (targetWidth, targetHeight),
-            interpolation=cv2.INTER_AREA,
-        )
 
     # HWC -> CHW，并保证内存连续，便于后续堆叠和送入网络
     frameChw = np.transpose(frame, (2, 0, 1))
     return np.ascontiguousarray(frameChw)
 
 
-def resolveImageShape(environment: AtariEnvironment,
-                      config: TrainingConfig) -> tuple[int, int, int]:
-    """根据环境观测空间和预处理尺寸，自动推导模型输入形状
+def resolveImageShape(environment: AtariEnvironment) -> tuple[int, int, int]:
+    """根据环境观测空间自动推导模型输入形状，保持原始分辨率
 
     返回:
         (C, H, W)
@@ -151,20 +135,7 @@ def resolveImageShape(environment: AtariEnvironment,
             f"当前训练流程仅支持 RGB 观测，observationSpace.shape={observationShape}"
         )
 
-    channels = observationShape[2]
-
-    if config.imageSize is None:
-        height, width = observationShape[0], observationShape[1]
-    elif isinstance(config.imageSize, int):
-        if config.imageSize <= 0:
-            raise ValueError("imageSize 必须为正整数")
-        height = width = config.imageSize
-    else:
-        height, width = config.imageSize
-        if height <= 0 or width <= 0:
-            raise ValueError("imageSize 的宽高必须为正整数")
-
-    return (channels, height, width)
+    return (observationShape[2], observationShape[0], observationShape[1])
 
 
 def setupLogging(config: TrainingConfig) -> tuple:
@@ -230,7 +201,7 @@ def main(config: TrainingConfig | None = None) -> None:
         lastModelPath = None
 
         try:
-            config.imageShape = resolveImageShape(environment, config)
+            config.imageShape = resolveImageShape(environment)
             config.numActions = environment.numActions
 
             print("=" * 64)
@@ -272,7 +243,7 @@ def main(config: TrainingConfig | None = None) -> None:
                 else:
                     state, info = environment.reset()
 
-                state = preprocessFrame(state, config.imageShape)
+                state = preprocessFrame(state)
 
                 totalReward = 0.0
                 stepsInEpisode = 0
@@ -286,7 +257,7 @@ def main(config: TrainingConfig | None = None) -> None:
 
                     # 与环境交互
                     nextState, reward, terminated, truncated, info = environment.step(action)
-                    nextState = preprocessFrame(nextState, config.imageShape)
+                    nextState = preprocessFrame(nextState)
                     done = terminated or truncated
 
                     # 奖励裁剪，Pong 本身是 ±1，这里主要是为其他 Atari 游戏预留
