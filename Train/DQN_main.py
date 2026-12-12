@@ -8,9 +8,11 @@ import shutil
 import sys
 import time
 import traceback
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
 
+import cv2
 import numpy as np
 import torch
 
@@ -57,7 +59,12 @@ class TrainingConfig:
     # ---------- 环境 ----------
     environmentName: str = "ALE/Pong-v5"
     observationType: str = "rgb"
-    # 由 observationSpace 自动推导，保持环境原始分辨率，格式 (C, H, W)
+
+    # ---------- 预处理与帧堆叠 ----------
+    frameColor: str = "rgb"        # "rgb" 或 "gray"
+    frameStackSize: int = 4
+
+    # 由预处理配置和 observationSpace 自动推导，保持原始分辨率，格式 (C, H, W)
     imageShape: tuple[int, int, int] | None = field(default=None, init=False)
     seed: int = 42
     device: torch.device = field(
@@ -74,7 +81,8 @@ class TrainingConfig:
     batchSize: int = 32
     targetUpdateFrequency: int = 1000
     max_grad_norm: float = 20.0
-    lr_decay_steps: int = 10000       # StepLR 默认的 step_size
+    # StepLR 的 step_size，单位是 update 次数（仅 schedulerName="StepLR" 时使用）
+    lr_decay_steps: int = 200000
     clipReward: bool = True
     maxStepsPerEpisode: int | None = None
 
@@ -89,10 +97,26 @@ class TrainingConfig:
     )
 
     # ---------- 学习率调度器 ----------
-    # schedulerName 对应 torch.optim.lr_scheduler 中的类名，例如 StepLR、ExponentialLR；
-    # 设为 None 表示不使用学习率调度器
-    schedulerName: str | None = "StepLR"
-    schedulerKwargs: dict = field(default_factory=lambda: {"gamma": 0.5})
+    # ReduceLROnPlateau：按评估表现自适应。评估指标持续提升时保持学习率不变，
+    # 连续 patience 次评估没有明显提升时才乘以 factor，且不会低于 min_lr。
+    schedulerName: str | None = "ReduceLROnPlateau"
+    schedulerKwargs: dict = field(
+        default_factory=lambda: {
+            "mode": "max",              # 评估奖励越大越好
+            "factor": 0.5,              # 触发时学习率减半
+            "patience": 4,              # 连续 4 次评估没进步才衰减
+            "threshold": 0.1,           # 至少提升 0.1 才算法进步
+            "threshold_mode": "abs",
+            "cooldown": 1,              # 衰减后等待 1 次评估再重新计数
+            "min_lr": 1e-6,             # 学习率下限
+        }
+    )
+
+    # ---------- 评估（用于自适应学习率） ----------
+    evalFrequency: int = 10      # 每训练多少回合评估一次
+    evalEpisodes: int = 3        # 每次评估跑多少个 greedy 回合
+    evalSeed: int = 1234         # 评估固定种子，降低评估噪声
+    evalMetricWindow: int = 3    # 对最近几次评估奖励再做移动平均
 
     # ---------- 探索 ----------
     initialEpsilon: float = 1.0
@@ -101,42 +125,54 @@ class TrainingConfig:
 
     # ---------- 日志与保存 ----------
     # 日志目录：每次运行会备份旧的 train.log，再新建 train.log
-    logDir: str = r"D:\LB\results\DQN_models\logs"
+    logDir: str = r"E:\LB\results\DQN_models\logs"
     logFileName: str = "train.log"
     logFrequency: int = 5
     movingAverageWindow: int = 50
     saveFrequency: int = 50
     # 模型保存目录：可直接改成任意路径，例如 r"D:\LB\models\assault"
-    checkpointDir: str = r"D:\LB\results\DQN_models"
+    checkpointDir: str = r"E:\LB\results\DQN_models"
 
     # ---------- 资源监控 ----------
     enableResourceMonitor: bool = True
     resourceMonitorInterval: float = 10.0   # 每多少秒输出一次资源信息
 
 
-def preprocessFrame(frame: np.ndarray) -> np.ndarray:
-    """将 ALE 的 RGB 帧转换为模型输入格式，保持原始分辨率
+def preprocessFrame(frame: np.ndarray, colorMode: str = "rgb") -> np.ndarray:
+    """将 ALE 原始分辨率观测转换为 CHW，不做 resize
+
+    注意：本函数必须与 Inference/DQN_main.py 中的同名函数保持一致。
 
     参数:
-        frame: ALE 输出的 RGB 帧，形状为 (H, W, 3)，uint8
+        frame:     RGB 观测 (H, W, 3) 或灰度观测 (H, W)，uint8
+        colorMode: "rgb" 保留三通道；"gray" 转为单通道
 
     返回:
-        (3, H, W) 的 uint8 数组，数值范围 [0, 255]
+        uint8 数组，形状 (C, H, W)，H/W 保持环境原始分辨率
     """
-    if frame.ndim != 3 or frame.shape[2] != 3:
-        raise ValueError(f"当前预处理只支持 RGB 帧，得到的 shape={frame.shape}")
+    if colorMode == "rgb":
+        if frame.ndim != 3 or frame.shape[2] != 3:
+            raise ValueError(
+                f"rgb 模式需要 (H, W, 3) 的 RGB 观测，得到 shape={frame.shape}"
+            )
+        # HWC -> CHW；ascontiguousarray 会复制，避免引用到环境复用的观测缓冲区
+        return np.ascontiguousarray(frame.transpose(2, 0, 1))
 
-    # HWC -> CHW，并保证内存连续，便于后续堆叠和送入网络
-    frameChw = np.transpose(frame, (2, 0, 1))
-    return np.ascontiguousarray(frameChw)
+    if colorMode == "gray":
+        if frame.ndim == 3 and frame.shape[2] == 3:
+            gray = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
+        elif frame.ndim == 2:
+            gray = frame
+        else:
+            raise ValueError(f"gray 模式的观测 shape 不支持: {frame.shape}")
+        return np.ascontiguousarray(gray[None, :, :])
+
+    raise ValueError(f"不支持的 colorMode: {colorMode}")
 
 
-def resolveImageShape(environment: AtariEnvironment) -> tuple[int, int, int]:
-    """根据环境观测空间自动推导模型输入形状，保持原始分辨率
-
-    返回:
-        (C, H, W)
-    """
+def resolveImageShape(environment: AtariEnvironment,
+                      config: TrainingConfig) -> tuple[int, int, int]:
+    """根据预处理配置和原始观测空间推导模型输入形状，返回 (C, H, W)"""
     observationShape = tuple(environment.observationSpace.shape)
 
     # 当前只实现了 RGB 观测，形状应为 (H, W, 3)
@@ -145,7 +181,74 @@ def resolveImageShape(environment: AtariEnvironment) -> tuple[int, int, int]:
             f"当前训练流程仅支持 RGB 观测，observationSpace.shape={observationShape}"
         )
 
-    return (observationShape[2], observationShape[0], observationShape[1])
+    if config.frameColor == "rgb":
+        channelsPerFrame = 3
+    elif config.frameColor == "gray":
+        channelsPerFrame = 1
+    else:
+        raise ValueError(f"不支持的 frameColor: {config.frameColor}")
+
+    return (
+        channelsPerFrame * config.frameStackSize,
+        observationShape[0],
+        observationShape[1],
+    )
+
+
+def evaluatePolicy(agent: DQNAgent, environment: AtariEnvironment,
+                   config: TrainingConfig) -> float:
+    """用 ε=0 跑 evalEpisodes 个回合，返回平均奖励
+
+    使用固定评估种子，保证不同评估之间可比；不会修改 epsilon、stepsCompleted
+    等训练状态，也不会写入回放池。
+    """
+    rewards = []
+    frames = deque(maxlen=config.frameStackSize)
+
+    agent.policyNetwork.eval()
+
+    try:
+        with torch.inference_mode():
+            for episode in range(config.evalEpisodes):
+                state, info = environment.reset(seed=config.evalSeed + episode)
+
+                firstFrame = preprocessFrame(state, config.frameColor)
+                frames.clear()
+                for _ in range(config.frameStackSize):
+                    frames.append(firstFrame)
+                stackedState = np.concatenate(frames, axis=0)
+
+                totalReward = 0.0
+                steps = 0
+
+                while True:
+                    stateTensor = torch.as_tensor(
+                        stackedState, dtype=torch.float32, device=config.device
+                    ).div_(255.0).unsqueeze(0)
+
+                    qValues = agent.policyNetwork(stateTensor)
+                    action = int(qValues.argmax(dim=1).item())
+
+                    nextState, reward, terminated, truncated, info = environment.step(action)
+
+                    totalReward += reward
+                    steps += 1
+
+                    frames.append(preprocessFrame(nextState, config.frameColor))
+                    stackedState = np.concatenate(frames, axis=0)
+
+                    if terminated or truncated:
+                        break
+
+                    if (config.maxStepsPerEpisode is not None
+                            and steps >= config.maxStepsPerEpisode):
+                        break
+
+                rewards.append(totalReward)
+    finally:
+        agent.policyNetwork.train()
+
+    return float(np.mean(rewards)) if rewards else 0.0
 
 
 def printDeviceInfo(agent=None) -> None:
@@ -261,6 +364,12 @@ def main(config: TrainingConfig | None = None) -> None:
 
         if config.warmupSteps > config.replayBufferCapacity:
             raise ValueError("warmupSteps 不能大于 replayBufferCapacity")
+        if config.evalFrequency <= 0:
+            raise ValueError("evalFrequency 必须为正整数")
+        if config.evalEpisodes <= 0:
+            raise ValueError("evalEpisodes 必须为正整数")
+        if config.evalMetricWindow <= 0:
+            raise ValueError("evalMetricWindow 必须为正整数")
 
         # 随机种子
         random.seed(config.seed)
@@ -274,9 +383,14 @@ def main(config: TrainingConfig | None = None) -> None:
         environment = AtariEnvironment(config.environmentName, config.observationType)
         agent = None
         lastModelPath = None
+        evalEnvironment = None
 
         try:
-            config.imageShape = resolveImageShape(environment)
+            # 评估使用独立的环境，避免影响训练环境的随机状态
+            evalEnvironment = AtariEnvironment(
+                config.environmentName, config.observationType
+            )
+            config.imageShape = resolveImageShape(environment, config)
             config.numActions = environment.numActions
 
             print("=" * 64)
@@ -286,18 +400,30 @@ def main(config: TrainingConfig | None = None) -> None:
             print(
                 f"原始观测: {tuple(environment.observationSpace.shape)} | "
                 f"模型输入: {config.imageShape} | "
+                f"帧堆叠: {config.frameStackSize} × "
+                f"{config.imageShape[1]}×{config.imageShape[2]} {config.frameColor} | "
                 f"回放容量: {config.replayBufferCapacity}"
             )
             print(
                 f"训练回合数: {config.trainingEpisodes} | "
                 f"warmup: {config.warmupSteps} | batch: {config.batchSize}"
             )
+            print(
+                f"学习率: {config.learningRate} | "
+                f"调度器: {config.schedulerName if config.schedulerName else '固定学习率'}"
+            )
+            print(
+                f"评估: 每 {config.evalFrequency} 训练回合 × {config.evalEpisodes} 回合 | "
+                f"评估种子: {config.evalSeed}"
+            )
             print(f"模型保存目录: {config.checkpointDir}")
             print("=" * 64)
 
             # 创建智能体和经验池
             agent = DQNAgent(config)
-            experience = GeneralExperienceBuffer(config.replayBufferCapacity)
+            experience = GeneralExperienceBuffer(
+                config.replayBufferCapacity, config.frameStackSize
+            )
 
             # 打印硬件与设备信息
             printDeviceInfo(agent)
@@ -307,6 +433,7 @@ def main(config: TrainingConfig | None = None) -> None:
             episodeLosses = []
             movingAverageRewards = []
             epsilonHistory = []
+            evalRewardHistory = []
             bestAverageReward = -float("inf")
 
             bestModelPath = os.path.join(config.checkpointDir, "best_model.pth")
@@ -326,7 +453,9 @@ def main(config: TrainingConfig | None = None) -> None:
                 else:
                     state, info = environment.reset()
 
-                state = preprocessFrame(state)
+                state = experience.resetFrameStack(
+                    preprocessFrame(state, config.frameColor)
+                )
 
                 totalReward = 0.0
                 stepsInEpisode = 0
@@ -340,7 +469,9 @@ def main(config: TrainingConfig | None = None) -> None:
 
                     # 与环境交互
                     nextState, reward, terminated, truncated, info = environment.step(action)
-                    nextState = preprocessFrame(nextState)
+                    nextState = experience.appendFrame(
+                        preprocessFrame(nextState, config.frameColor)
+                    )
                     done = terminated or truncated
 
                     # 奖励裁剪，Pong 本身是 ±1，这里主要是为其他 Atari 游戏预留
@@ -448,6 +579,24 @@ def main(config: TrainingConfig | None = None) -> None:
                     movingAverage = float(np.mean(episodeRewards))
                 movingAverageRewards.append(movingAverage)
 
+                # 定期 greedy 评估，并用评估奖励驱动自适应学习率
+                if episode == 1 or episode % config.evalFrequency == 0:
+                    evalReward = evaluatePolicy(agent, evalEnvironment, config)
+                    evalRewardHistory.append(evalReward)
+
+                    evalMetric = float(np.mean(
+                        evalRewardHistory[-config.evalMetricWindow:]
+                    ))
+                    agent.stepScheduler(evalMetric)
+
+                    currentLr = agent.optimizer.param_groups[0]["lr"]
+                    print(
+                        f"评估 | 回合 {episode:4d} | "
+                        f"评估奖励: {evalReward:7.2f} | "
+                        f"平滑指标: {evalMetric:7.2f} | "
+                        f"LR: {currentLr:.2e}"
+                    )
+
                 # 保存更新最佳模型
                 if movingAverage > bestAverageReward:
                     bestAverageReward = movingAverage
@@ -467,6 +616,7 @@ def main(config: TrainingConfig | None = None) -> None:
                         f"移动平均: {movingAverage:7.2f} | "
                         f"平均损失: {averageLoss:7.4f} | "
                         f"Epsilon: {stats['currentEpsilon']:.3f} | "
+                        f"LR: {stats['learningRate']:.2e} | "
                         f"回放池: {len(experience):5d}"
                     )
 
@@ -482,6 +632,8 @@ def main(config: TrainingConfig | None = None) -> None:
                     print("保存最终模型失败:")
                     traceback.print_exc()
 
+            if evalEnvironment is not None:
+                evalEnvironment.env.close()
             environment.env.close()
             print("环境已关闭")
 

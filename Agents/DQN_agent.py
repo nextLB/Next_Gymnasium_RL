@@ -189,8 +189,10 @@ class DQNAgent:
         """根据 config 创建学习率调度器
 
         config.schedulerName 对应 torch.optim.lr_scheduler 中的类名，
-        例如 StepLR、ExponentialLR、CosineAnnealingLR；设为 None 表示不使用调度器。
+        例如 StepLR、ExponentialLR、CosineAnnealingLR、ReduceLROnPlateau；
+        设为 None 表示不使用调度器。
         config.schedulerKwargs 是传给调度器的额外参数。
+        ReduceLROnPlateau 由训练循环调用 stepScheduler(metric) 驱动。
         """
         schedulerName = getattr(self.config, "schedulerName", None)
 
@@ -314,7 +316,13 @@ class DQNAgent:
             self.policyNetwork.parameters(), self.config.max_grad_norm
         )
         self.optimizer.step()
-        if self.scheduler is not None:
+
+        # ReduceLROnPlateau 需要评估指标，由训练循环调用 stepScheduler()；
+        # 其他调度器（StepLR 等）仍按更新次数在这里 step。
+        if (self.scheduler is not None
+                and not isinstance(
+                    self.scheduler, optim.lr_scheduler.ReduceLROnPlateau
+                )):
             self.scheduler.step()
 
         self.updateCount += 1
@@ -326,6 +334,15 @@ class DQNAgent:
 
         self.lastLoss = loss.item()
         return self.lastLoss
+
+    def stepScheduler(self, metric: float) -> None:
+        """用评估指标驱动自适应学习率调度器
+
+        仅对 ReduceLROnPlateau 生效；它根据指标是否还在提升来决定是否降低学习率。
+        普通调度器（StepLR 等）仍然在 update() 里按更新次数 step。
+        """
+        if isinstance(self.scheduler, optim.lr_scheduler.ReduceLROnPlateau):
+            self.scheduler.step(metric)
 
     def getTrainingStatistics(self) -> dict:
         """获取训练统计信息"""

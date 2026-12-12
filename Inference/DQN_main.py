@@ -4,7 +4,7 @@
 
 import os
 import sys
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass, field
 
 import cv2
@@ -26,12 +26,16 @@ class InferenceConfig:
 
     # ---------- 模型 ----------
     # 默认指向训练输出目录，可按实际路径修改
-    modelPath: str = r"D:\LB\results\DQN_models\best_model.pth"
+    modelPath: str = r"E:\LB\results\DQN_models\best_model.pth"
 
     # ---------- 环境 ----------
     environmentName: str = "ALE/Pong-v5"
     observationType: str = "rgb"
     seed: int | None = 42
+
+    # ---------- 预处理 ----------
+    frameColor: str = "rgb"
+    frameStackSize: int = 4
 
     # ---------- 推理 ----------
     numEpisodes: int = 5
@@ -48,15 +52,28 @@ class InferenceConfig:
     showQValues: bool = True
 
 
-def preprocessFrame(frame: np.ndarray) -> np.ndarray:
-    """与 Train/DQN_main.py 中的预处理保持一致
+def preprocessFrame(frame: np.ndarray, colorMode: str = "rgb") -> np.ndarray:
+    """将 ALE 原始分辨率观测转换为 CHW，不做 resize
 
-    RGB HWC -> CHW，保持原始分辨率，不做 resize。
+    注意：本函数必须与 Train/DQN_main.py 中的同名函数保持一致。
     """
-    if frame.ndim != 3 or frame.shape[2] != 3:
-        raise ValueError(f"当前推理只支持 RGB 帧，得到的 shape={frame.shape}")
+    if colorMode == "rgb":
+        if frame.ndim != 3 or frame.shape[2] != 3:
+            raise ValueError(
+                f"rgb 模式需要 (H, W, 3) 的 RGB 观测，得到 shape={frame.shape}"
+            )
+        return np.ascontiguousarray(frame.transpose(2, 0, 1))
 
-    return np.ascontiguousarray(np.transpose(frame, (2, 0, 1)))
+    if colorMode == "gray":
+        if frame.ndim == 3 and frame.shape[2] == 3:
+            gray = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
+        elif frame.ndim == 2:
+            gray = frame
+        else:
+            raise ValueError(f"gray 模式的观测 shape 不支持: {frame.shape}")
+        return np.ascontiguousarray(gray[None, :, :])
+
+    raise ValueError(f"不支持的 colorMode: {colorMode}")
 
 
 def getCheckpointConfigValue(checkpointConfig, key: str):
@@ -93,29 +110,56 @@ def loadNetwork(config: InferenceConfig, environment: AtariEnvironment) -> tuple
 
     checkpointConfig = checkpoint.get("config")
 
-    # 环境原始观测是 HWC，模型输入是 CHW
+    # 环境原始观测是 HWC，模型输入是 CHW + 帧堆叠
     observationShape = tuple(environment.observationSpace.shape)
     if len(observationShape) != 3 or observationShape[2] != 3:
         raise ValueError(
             f"当前推理只支持 RGB 观测，observationSpace.shape={observationShape}"
         )
 
-    environmentImageShape = (
-        observationShape[2],
+    # 防止拿一个游戏的模型去跑另一个游戏
+    checkpointEnv = getCheckpointConfigValue(checkpointConfig, "environmentName")
+    if checkpointEnv is not None and checkpointEnv != config.environmentName:
+        raise ValueError(
+            f"checkpoint 是在 {checkpointEnv} 上训练的，"
+            f"当前推理环境是 {config.environmentName}"
+        )
+
+    if config.frameColor == "rgb":
+        channelsPerFrame = 3
+    elif config.frameColor == "gray":
+        channelsPerFrame = 1
+    else:
+        raise ValueError(f"不支持的 frameColor: {config.frameColor}")
+
+    expectedImageShape = (
+        channelsPerFrame * config.frameStackSize,
         observationShape[0],
         observationShape[1],
     )
 
+    # checkpoint 中记录的预处理参数必须与当前推理配置一致
+    for key, currentValue in (
+        ("frameColor", config.frameColor),
+        ("frameStackSize", config.frameStackSize),
+    ):
+        checkpointValue = getCheckpointConfigValue(checkpointConfig, key)
+        if checkpointValue is not None and checkpointValue != currentValue:
+            raise ValueError(
+                f"checkpoint 的 {key}={checkpointValue} 与当前推理配置 "
+                f"{currentValue} 不一致"
+            )
+
     imageShape = getCheckpointConfigValue(checkpointConfig, "imageShape")
     if imageShape is None:
-        imageShape = environmentImageShape
+        imageShape = expectedImageShape
     else:
         imageShape = tuple(int(value) for value in imageShape)
 
-    if imageShape != environmentImageShape:
+    if imageShape != expectedImageShape:
         raise ValueError(
-            f"checkpoint 的 imageShape={imageShape} 与当前环境 {environmentImageShape} 不一致；"
-            "当前推理流程不支持 resize"
+            f"checkpoint 的 imageShape={imageShape} 与当前推理预处理 "
+            f"{expectedImageShape} 不一致；请确认模型和预处理配置匹配"
         )
 
     environmentNumActions = environment.actionSpace.n
@@ -208,7 +252,11 @@ def runInference(config: InferenceConfig) -> None:
         print(f"设备: {config.device}")
         if config.device.type == "cuda":
             print(f"GPU: {torch.cuda.get_device_name(0)}")
-        print(f"输入形状: {imageShape} | 动作数: {numActions}")
+        print(
+            f"输入形状: {imageShape} | 动作数: {numActions} | "
+            f"帧堆叠: {config.frameStackSize}×{imageShape[1]}×{imageShape[2]} "
+            f"{config.frameColor}"
+        )
         print(f"动作含义: {environment.actionMeanings}")
         print(
             f"训练进度: stepsCompleted={checkpoint.get('stepsCompleted', '未知')} | "
@@ -218,6 +266,7 @@ def runInference(config: InferenceConfig) -> None:
         print("=" * 64)
 
         episodeRewards = []
+        frames = deque(maxlen=config.frameStackSize)
 
         for episode in range(1, config.numEpisodes + 1):
             if episode == 1:
@@ -225,14 +274,19 @@ def runInference(config: InferenceConfig) -> None:
             else:
                 state, info = environment.reset()
 
+            firstFrame = preprocessFrame(state, config.frameColor)
+            frames.clear()
+            for _ in range(config.frameStackSize):
+                frames.append(firstFrame)
+            stackedState = np.concatenate(frames, axis=0)
+
             totalReward = 0.0
             steps = 0
             actionCounts = Counter()
 
             while True:
-                processedState = preprocessFrame(state)
                 stateTensor = torch.as_tensor(
-                    processedState, dtype=torch.float32, device=config.device
+                    stackedState, dtype=torch.float32, device=config.device
                 ).div_(255.0).unsqueeze(0)
 
                 with torch.inference_mode():
@@ -243,6 +297,9 @@ def runInference(config: InferenceConfig) -> None:
                 actionName = environment.actionMeanings[action]
 
                 nextState, reward, terminated, truncated, info = environment.step(action)
+
+                frames.append(preprocessFrame(nextState, config.frameColor))
+                stackedState = np.concatenate(frames, axis=0)
 
                 totalReward += reward
                 steps += 1
@@ -265,8 +322,6 @@ def runInference(config: InferenceConfig) -> None:
                     ):
                         print("\n用户按 q/Esc，停止推理")
                         return
-
-                state = nextState
 
                 if terminated or truncated:
                     break
