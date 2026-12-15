@@ -473,7 +473,7 @@ def main(config: TrainingConfig | None = None) -> None:
             movingAverageRewards = []
             epsilonHistory = []
             evalRewardHistory = []
-            bestAverageReward = -float("inf")
+            bestEpisodeReward = -float("inf")
 
             bestModelPath = os.path.join(config.checkpointDir, "best_model.pth")
             lastModelPath = os.path.join(config.checkpointDir, "last_model.pth")
@@ -636,10 +636,14 @@ def main(config: TrainingConfig | None = None) -> None:
                         f"LR: {currentLr:.2e}"
                     )
 
-                # 保存更新最佳模型
-                if movingAverage > bestAverageReward:
-                    bestAverageReward = movingAverage
+                # 保存更新最佳模型：以训练回合总奖励（日志中的“奖励”）严格创新高为准
+                if totalReward > bestEpisodeReward:
+                    bestEpisodeReward = totalReward
                     agent.saveCheckpoint(bestModelPath)
+                    print(
+                        f"保存最优模型 | 回合 {episode:4d} | "
+                        f"奖励: {totalReward:7.2f} | 步数: {stepsInEpisode:4d}"
+                    )
 
                 # 定期保存最新模型
                 if config.saveFrequency > 0 and episode % config.saveFrequency == 0:
