@@ -131,7 +131,6 @@ class TrainingConfig:
     logFileName: str = "train.log"
     logFrequency: int = 5
     movingAverageWindow: int = 50
-    saveFrequency: int = 50
     # 模型保存目录：可直接改成任意路径，例如 r"D:\LB\models\assault"
     checkpointDir: str = r"E:\LB\results\DQN_models"
 
@@ -644,10 +643,6 @@ def main(config: TrainingConfig | None = None) -> None:
                         f"保存最优模型 | 回合 {episode:4d} | "
                         f"奖励: {totalReward:7.2f} | 步数: {stepsInEpisode:4d}"
                     )
-
-                # 定期保存最新模型
-                if config.saveFrequency > 0 and episode % config.saveFrequency == 0:
-                    agent.saveCheckpoint(lastModelPath)
 
                 # 定期日志输出
                 if episode == 1 or episode % config.logFrequency == 0:
