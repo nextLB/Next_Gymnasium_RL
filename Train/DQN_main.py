@@ -62,9 +62,11 @@ class TrainingConfig:
 
     # ---------- 预处理与帧堆叠 ----------
     frameColor: str = "rgb"        # "rgb" 或 "gray"
+    # 缩放目标 (height, width)；None 表示不缩放，保持原始分辨率
+    frameSize: tuple[int, int] | None = (84, 84)
     frameStackSize: int = 4
 
-    # 由预处理配置和 observationSpace 自动推导，保持原始分辨率，格式 (C, H, W)
+    # 由预处理配置和 observationSpace 自动推导，格式 (C, H, W)
     imageShape: tuple[int, int, int] | None = field(default=None, init=False)
     seed: int = 42
     device: torch.device = field(
@@ -135,39 +137,65 @@ class TrainingConfig:
 
     # ---------- 资源监控 ----------
     enableResourceMonitor: bool = True
-    resourceMonitorInterval: float = 10.0   # 每多少秒输出一次资源信息
+    resourceMonitorInterval: float = 180.0   # 每多少秒输出一次资源信息
 
 
-def preprocessFrame(frame: np.ndarray, colorMode: str = "rgb") -> np.ndarray:
-    """将 ALE 原始分辨率观测转换为 CHW，不做 resize
+def preprocessFrame(
+    frame: np.ndarray,
+    colorMode: str = "rgb",
+    frameSize: tuple[int, int] | None = None,
+) -> np.ndarray:
+    """将 ALE 原始观测转换为 CHW，并可缩放到指定分辨率
 
     注意：本函数必须与 Inference/DQN_main.py 中的同名函数保持一致。
 
     参数:
         frame:     RGB 观测 (H, W, 3) 或灰度观测 (H, W)，uint8
         colorMode: "rgb" 保留三通道；"gray" 转为单通道
+        frameSize: 缩放目标 (height, width)；None 表示不缩放，保持原始分辨率
 
     返回:
-        uint8 数组，形状 (C, H, W)，H/W 保持环境原始分辨率
+        uint8 数组，形状 (C, H, W)
     """
+    # 1. 颜色处理：灰度先转再缩放，计算量只有 RGB 缩放的 1/3
     if colorMode == "rgb":
         if frame.ndim != 3 or frame.shape[2] != 3:
             raise ValueError(
                 f"rgb 模式需要 (H, W, 3) 的 RGB 观测，得到 shape={frame.shape}"
             )
-        # HWC -> CHW；ascontiguousarray 会复制，避免引用到环境复用的观测缓冲区
-        return np.ascontiguousarray(frame.transpose(2, 0, 1))
-
-    if colorMode == "gray":
+        image = frame
+    elif colorMode == "gray":
         if frame.ndim == 3 and frame.shape[2] == 3:
-            gray = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
+            image = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
         elif frame.ndim == 2:
-            gray = frame
+            image = frame
         else:
             raise ValueError(f"gray 模式的观测 shape 不支持: {frame.shape}")
-        return np.ascontiguousarray(gray[None, :, :])
+    else:
+        raise ValueError(f"不支持的 colorMode: {colorMode}")
 
-    raise ValueError(f"不支持的 colorMode: {colorMode}")
+    # 2. 分辨率缩放
+    if frameSize is not None:
+        if len(frameSize) != 2:
+            raise ValueError(f"frameSize 需要 (height, width)，得到 {frameSize}")
+
+        targetH, targetW = int(frameSize[0]), int(frameSize[1])
+        if targetH <= 0 or targetW <= 0:
+            raise ValueError(f"frameSize 必须为正整数，得到 {frameSize}")
+
+        sourceH, sourceW = image.shape[:2]
+        if (targetH, targetW) != (sourceH, sourceW):
+            # 缩小用 INTER_AREA 抗混叠，放大用 INTER_LINEAR
+            shrinking = targetH * targetW < sourceH * sourceW
+            interpolation = cv2.INTER_AREA if shrinking else cv2.INTER_LINEAR
+            # 注意 cv2.resize 的 dsize 顺序是 (width, height)
+            image = cv2.resize(image, (targetW, targetH), interpolation=interpolation)
+
+    # 3. HWC -> CHW；ascontiguousarray 会复制，避免引用到环境复用的观测缓冲区
+    if colorMode == "gray":
+        return np.ascontiguousarray(image[None, :, :])   # (H, W) -> (1, H, W)
+
+    return np.ascontiguousarray(image.transpose(2, 0, 1))  # (H, W, 3) -> (3, H, W)
 
 
 def resolveImageShape(environment: AtariEnvironment,
@@ -188,10 +216,19 @@ def resolveImageShape(environment: AtariEnvironment,
     else:
         raise ValueError(f"不支持的 frameColor: {config.frameColor}")
 
+    if config.frameSize is not None:
+        if len(config.frameSize) != 2:
+            raise ValueError(f"frameSize 需要 (height, width)，得到 {config.frameSize}")
+        frameH, frameW = int(config.frameSize[0]), int(config.frameSize[1])
+        if frameH <= 0 or frameW <= 0:
+            raise ValueError(f"frameSize 必须为正整数，得到 {config.frameSize}")
+    else:
+        frameH, frameW = observationShape[0], observationShape[1]
+
     return (
         channelsPerFrame * config.frameStackSize,
-        observationShape[0],
-        observationShape[1],
+        frameH,
+        frameW,
     )
 
 
@@ -212,7 +249,7 @@ def evaluatePolicy(agent: DQNAgent, environment: AtariEnvironment,
             for episode in range(config.evalEpisodes):
                 state, info = environment.reset(seed=config.evalSeed + episode)
 
-                firstFrame = preprocessFrame(state, config.frameColor)
+                firstFrame = preprocessFrame(state, config.frameColor, config.frameSize)
                 frames.clear()
                 for _ in range(config.frameStackSize):
                     frames.append(firstFrame)
@@ -234,7 +271,9 @@ def evaluatePolicy(agent: DQNAgent, environment: AtariEnvironment,
                     totalReward += reward
                     steps += 1
 
-                    frames.append(preprocessFrame(nextState, config.frameColor))
+                    frames.append(
+                        preprocessFrame(nextState, config.frameColor, config.frameSize)
+                    )
                     stackedState = np.concatenate(frames, axis=0)
 
                     if terminated or truncated:
@@ -454,7 +493,7 @@ def main(config: TrainingConfig | None = None) -> None:
                     state, info = environment.reset()
 
                 state = experience.resetFrameStack(
-                    preprocessFrame(state, config.frameColor)
+                    preprocessFrame(state, config.frameColor, config.frameSize)
                 )
 
                 totalReward = 0.0
@@ -470,7 +509,7 @@ def main(config: TrainingConfig | None = None) -> None:
                     # 与环境交互
                     nextState, reward, terminated, truncated, info = environment.step(action)
                     nextState = experience.appendFrame(
-                        preprocessFrame(nextState, config.frameColor)
+                        preprocessFrame(nextState, config.frameColor, config.frameSize)
                     )
                     done = terminated or truncated
 
