@@ -126,17 +126,29 @@ class TrainingConfig:
     epsilonDecaySteps: int = 50000
 
     # ---------- 日志与保存 ----------
-    # 日志目录：每次运行会备份旧的 train.log，再新建 train.log
-    logDir: str = r"E:\LB\results\DQN_models\logs"
+    # 模型保存根目录：实际目录按游戏自动分到 <modelRoot>/<游戏名>，
+    # 例如 E:\LB\results\DQN_models\Pong-v5
+    modelRoot: str = r"E:\LB\results\DQN_models"
+
+    # 以下两个目录由 modelRoot 和 environmentName 自动推导，无需手动修改
+    # 模型保存目录：<modelRoot>/<游戏名>
+    checkpointDir: str = field(default="", init=False)
+    # 日志目录：<modelRoot>/<游戏名>/logs；每次运行会备份旧 train.log，再新建 train.log
+    logDir: str = field(default="", init=False)
+
     logFileName: str = "train.log"
     logFrequency: int = 5
     movingAverageWindow: int = 50
-    # 模型保存目录：可直接改成任意路径，例如 r"D:\LB\models\assault"
-    checkpointDir: str = r"E:\LB\results\DQN_models"
 
     # ---------- 资源监控 ----------
     enableResourceMonitor: bool = True
     resourceMonitorInterval: float = 180.0   # 每多少秒输出一次资源信息
+
+    def __post_init__(self) -> None:
+        """根据 environmentName 自动生成按游戏区分的模型和日志目录"""
+        gameName = self.environmentName.split("/")[-1].strip()
+        self.checkpointDir = os.path.join(self.modelRoot, gameName)
+        self.logDir = os.path.join(self.checkpointDir, "logs")
 
 
 def preprocessFrame(
