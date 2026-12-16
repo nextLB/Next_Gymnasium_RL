@@ -26,7 +26,7 @@ class InferenceConfig:
 
     # ---------- 模型 ----------
     # 默认指向训练输出目录，可按实际路径修改
-    modelPath: str = r"E:\LB\results\DQN_models\best_model.pth"
+    modelPath: str = r"Models/Pong-v5/best_DQN_model_inference.pth"
 
     # ---------- 环境 ----------
     environmentName: str = "ALE/Pong-v5"
