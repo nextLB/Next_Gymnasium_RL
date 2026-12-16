@@ -40,7 +40,7 @@ class InferenceConfig:
     frameStackSize: int = 4
 
     # ---------- 推理 ----------
-    numEpisodes: int = 5
+    numEpisodes: int = 1
     maxStepsPerEpisode: int | None = None
     delayMs: int = 30
     device: torch.device = field(
@@ -52,6 +52,13 @@ class InferenceConfig:
     windowScale: int = 2
     showOverlay: bool = True
     showQValues: bool = True
+
+    # ---------- 视频保存 ----------
+    saveVideo: bool = True                 # 是否在可视化同时录制视频
+    # 视频保存路径（.mp4）；相对路径按项目根目录解析，也可以写绝对路径
+    videoPath: str = r"Models/Pong-v5/inference.mp4"
+    saveGif: bool = True                  # 推理结束时是否把视频转成同名 .gif
+    videoFps: int = 30                     # 写入视频的帧率
 
 
 def preprocessFrame(
@@ -234,8 +241,137 @@ def loadNetwork(config: InferenceConfig, environment: AtariEnvironment) -> tuple
     return network, imageShape, numActions, checkpoint
 
 
+# GIF 体积控制：转换时按目标帧率抽帧（视频本身仍按完整帧率保存）
+GIF_TARGET_FPS = 15
+
+
+def resolveProjectPath(path: str) -> str:
+    """相对路径按项目根目录解析，绝对路径原样返回"""
+    if os.path.isabs(path):
+        return os.path.normpath(path)
+    return os.path.normpath(os.path.join(PROJECT_ROOT, path))
+
+
+def createVideoWriter(config: InferenceConfig,
+                      observationShape: tuple) -> cv2.VideoWriter | None:
+    """按配置创建 MP4 视频写入器；不需要录制时返回 None
+
+    参数:
+        observationShape: 环境原始观测形状 (H, W, 3)
+    """
+    if not config.saveVideo:
+        return None
+
+    if not config.render:
+        print("提示 | render=False 时不显示画面，也不会录制视频")
+        return None
+
+    if config.videoFps <= 0:
+        raise ValueError(f"videoFps 必须为正整数，得到 {config.videoFps}")
+
+    videoPath = resolveProjectPath(config.videoPath)
+    outputDir = os.path.dirname(videoPath)
+    if outputDir:
+        os.makedirs(outputDir, exist_ok=True)
+
+    frameHeight, frameWidth = int(observationShape[0]), int(observationShape[1])
+    scale = config.windowScale if config.windowScale > 1 else 1
+    frameSize = (frameWidth * scale, frameHeight * scale)
+
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    writer = cv2.VideoWriter(videoPath, fourcc, float(config.videoFps), frameSize)
+
+    if not writer.isOpened():
+        raise RuntimeError(f"无法创建视频文件: {videoPath}")
+
+    print(
+        f"视频保存已开启: {videoPath} | "
+        f"{frameSize[0]}x{frameSize[1]} | {config.videoFps}fps"
+    )
+    return writer
+
+
+def writeVideoFrame(writer: cv2.VideoWriter | None, display: np.ndarray) -> None:
+    """把一帧显示画面（BGR）写入视频；writer 为 None 时忽略"""
+    if writer is not None:
+        writer.write(display)
+
+
+def closeVideoWriter(writer: cv2.VideoWriter | None,
+                     config: InferenceConfig) -> None:
+    """释放视频写入器，并打印视频保存结果"""
+    if writer is None:
+        return
+
+    writer.release()
+
+    videoPath = resolveProjectPath(config.videoPath)
+    if os.path.isfile(videoPath):
+        sizeMb = os.path.getsize(videoPath) / 1024**2
+        print(f"视频已保存: {videoPath} | {sizeMb:.2f} MiB")
+
+
+def convertVideoToGif(config: InferenceConfig) -> str | None:
+    """把已保存的 MP4 视频整体转换为同名 .gif
+
+    为避免 GIF 过大，按 GIF_TARGET_FPS 抽帧；返回保存的 GIF 路径，
+    未开启或视频无效时返回 None。
+    """
+    if not config.saveGif:
+        return None
+
+    videoPath = resolveProjectPath(config.videoPath)
+    if not os.path.isfile(videoPath):
+        print(f"跳过 GIF 转换：找不到视频文件 {videoPath}")
+        return None
+
+    # 延迟导入，未开启 GIF 转换时不依赖 Pillow
+    from PIL import Image
+
+    gifPath = os.path.splitext(videoPath)[0] + ".gif"
+    fps = max(1, int(config.videoFps))
+
+    # 抽帧步长：videoFps=30、GIF_TARGET_FPS=15 时每 2 帧取 1 帧
+    frameStep = max(1, int(round(fps / GIF_TARGET_FPS)))
+    frameDurationMs = max(1, int(round(1000.0 * frameStep / fps)))
+
+    capture = cv2.VideoCapture(videoPath)
+    images = []
+    try:
+        frameIndex = 0
+        while True:
+            ok, frame = capture.read()
+            if not ok:
+                break
+            if frameIndex % frameStep == 0:
+                # OpenCV 读出的是 BGR，Pillow 需要 RGB
+                rgbFrame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                images.append(Image.fromarray(rgbFrame))
+            frameIndex += 1
+    finally:
+        capture.release()
+
+    if not images:
+        print(f"跳过 GIF 转换：视频中没有可用帧 {videoPath}")
+        return None
+
+    print(f"正在转换 GIF: {gifPath}（{len(images)} 帧）...")
+    images[0].save(
+        gifPath,
+        save_all=True,
+        append_images=images[1:],
+        duration=frameDurationMs,
+        loop=0,
+    )
+
+    sizeMb = os.path.getsize(gifPath) / 1024**2
+    print(f"GIF 已保存: {gifPath} | {sizeMb:.2f} MiB")
+    return gifPath
+
+
 def visualizeFrame(frame: np.ndarray, windowName: str, delayMs: int,
-                   lines: list[str], config: InferenceConfig) -> bool:
+                   lines: list[str], config: InferenceConfig,
+                   videoWriter: cv2.VideoWriter | None = None) -> bool:
     """显示一帧画面，并叠加文字信息
 
     返回:
@@ -268,6 +404,9 @@ def visualizeFrame(frame: np.ndarray, windowName: str, delayMs: int,
             )
             y += 22
 
+    # 把最终显示画面写入视频（未开启录制时 writer 为 None，什么也不做）
+    writeVideoFrame(videoWriter, display)
+
     cv2.imshow(windowName, display)
     key = cv2.waitKey(max(1, delayMs)) & 0xFF
 
@@ -288,6 +427,7 @@ def runInference(config: InferenceConfig) -> None:
     """加载模型并在指定游戏中执行推理演示"""
     environment = AtariEnvironment(config.environmentName, config.observationType)
     windowName = f"DQN Inference - {config.environmentName.split('/')[-1]}"
+    videoWriter = None
 
     try:
         network, imageShape, numActions, checkpoint = loadNetwork(config, environment)
@@ -310,6 +450,8 @@ def runInference(config: InferenceConfig) -> None:
         )
         print(f"推理回合数: {config.numEpisodes} | 显示延迟: {config.delayMs}ms")
         print("=" * 64)
+
+        videoWriter = createVideoWriter(config, environment.observationSpace.shape)
 
         episodeRewards = []
         frames = deque(maxlen=config.frameStackSize)
@@ -366,7 +508,8 @@ def runInference(config: InferenceConfig) -> None:
                         lines.append(qText)
 
                     if not visualizeFrame(
-                        nextState, windowName, config.delayMs, lines, config
+                        nextState, windowName, config.delayMs, lines,
+                        config, videoWriter
                     ):
                         print("\n用户按 q/Esc，停止推理")
                         return
@@ -391,6 +534,13 @@ def runInference(config: InferenceConfig) -> None:
             )
 
     finally:
+        closeVideoWriter(videoWriter, config)
+        if videoWriter is not None:
+            try:
+                convertVideoToGif(config)
+            except Exception as exc:
+                print(f"GIF 转换失败: {exc}")
+
         environment.env.close()
         if config.render:
             cv2.destroyAllWindows()
