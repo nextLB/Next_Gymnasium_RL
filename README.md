@@ -3,7 +3,7 @@
 The following shows the results of using the DQN algorithm for Pong inference.
 
 <p align="center">
-    <img src="docs/gifs/pong_dqn_inference.gif" alt="Pong inference demo" width="480">
+    <img src="docs/gifs/pong_dqn_inference.gif" alt="Pong inference demo" width="360" height="240">
 </p>
 
 ## Install
